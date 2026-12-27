@@ -407,7 +407,7 @@ function strategySummary() {
   const mods = c.script_modules || {};
   const on = Object.values(mods).filter(Boolean).length;
   const total = Object.keys(mods).length;
-  const mode = { quality: "指定品质", specific: "指定花朵", count: "库存最少优先", restock: "补库存", top_restock: "置顶补库存" }[c.land_plant?.plant_mode] || c.land_plant?.plant_mode || "—";
+  const mode = { quality: "指定品质", specific: "指定花朵", count: "库存最少优先", restock: "补库存", top_restock: "置顶补库存", demand: "按消耗补种" }[c.land_plant?.plant_mode] || c.land_plant?.plant_mode || "—";
   return `<div class="summary-strip">
     <span>已启用 <b>${on}/${total}</b> 个模块</span>
     <span>轮询间隔 <b>${fmt(c._engine?.loopIntervalMinutes)} 分钟</b></span>

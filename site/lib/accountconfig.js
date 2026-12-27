@@ -188,7 +188,7 @@ function defaultConfig() {
       water_bucket_threshold: 0, water_bucket_fallback_time: "",
     },
     land_plant: {
-      auto_plant: true, keep_water: 0, plant_mode: "restock", speed_limit: 20, unlock_land: true,
+      auto_plant: true, keep_water: 0, plant_mode: "demand", speed_limit: 20, unlock_land: true,
       video_speed: true, auto_harvest: true, restock_count: 1500, task_priority: true,
       quality_filter: [], use_speed_card: false, plant_blacklist: [], flower_level_max: 0,
       flower_level_min: 0, plant_group_size: 1, custom_plant_lands: 0, specific_flower_ids: [],
@@ -196,6 +196,8 @@ function defaultConfig() {
       harvest_delay_minutes: 0, free_speedup_threshold: 1,
       // 规整种植：按地块分组种同一种花；置顶花朵单独补库存数量
       grouped_plant_enabled: false, top_restock_count: 0,
+      // demand 模式：按订单实际消耗补种，库存覆盖目标天数
+      demand_cover_days: 7, demand_min_rate: 1,
     },
     activity: {
       yule: {

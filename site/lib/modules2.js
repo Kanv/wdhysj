@@ -1196,6 +1196,9 @@ function normCustomFlowers(raw, pool) {
  *   count        — 库存最少优先
  *   restock      — 补到 restock_count，缺口大的优先
  *   top_restock  — 只对置顶花补到 top_restock_count
+ *   demand       — 按实际消耗补种：conf._demandRates 为 Map<flowerId,日消耗>，
+ *                  库存可撑天数 < demand_cover_days（默认7）的花优先，
+ *                  缺口 = 日消耗×目标天数 − 库存；无消耗数据/已覆盖时退回 restock
  */
 function pickSequence(n, pool, conf) {
   const mode = String(conf.plant_mode || "restock");
@@ -1222,6 +1225,22 @@ function pickSequence(n, pool, conf) {
       .sort((a, b) => b.need - a.need || a.flower_id - b.flower_id);
     const subAsc = byStockAsc(sub).map((p) => p.flower_id);
     return gaps.length ? gapFill(gaps, n, subAsc) : cycleFill(subAsc, n);
+  }
+
+  if (mode === "demand") {
+    const rates = conf._demandRates instanceof Map ? conf._demandRates : new Map();
+    const coverDays = Math.max(1, Number(conf.demand_cover_days ?? 7) || 7);
+    const minRate = Math.max(0, Number(conf.demand_min_rate ?? 1) || 0);
+    const gaps = pool
+      .map((p) => {
+        const rate = Number(rates.get(p.flower_id) || 0);
+        return { ...p, rate, need: rate >= minRate ? Math.ceil(rate * coverDays) - p.count : 0 };
+      })
+      .filter((p) => p.need > 0)
+      // 可撑天数少的先补；同天数消耗大的先补
+      .sort((a, b) => (a.count / a.rate) - (b.count / b.rate) || b.rate - a.rate || a.flower_id - b.flower_id);
+    if (gaps.length) return gapFill(gaps, n, asc);
+    // 无消耗数据或高消耗花库存已覆盖目标天数：退回 restock 逻辑（下方）
   }
 
   // restock（默认）
@@ -1304,7 +1323,7 @@ function planPlanting(emptyLands, pool, conf) {
 }
 
 // 种花配置（script_modules.land）：收获 → 解锁 → 按策略种植 → 加速 → 浇水
-registerModule("landPlant", "种花配置", async ({ session, log, signal, opts, cfg }) => {
+registerModule("landPlant", "种花配置", async ({ session, log, signal, opts, cfg, account }) => {
   const conf = cfg?.land_plant || {};
   const flowers = require("./flowers");
 
@@ -1417,6 +1436,21 @@ registerModule("landPlant", "种花配置", async ({ session, log, signal, opts,
       if (pool.length !== raw) log(`[landPlant] 花种池 ${raw} → ${pool.length} 种（滤掉未培育）`);
     }
 
+    // 持久回避实测不可种的花：培育表 status=2 仍有少数花服务端回
+    // 「花朵培育尚未成功」（一号实测 4 种、每轮白试一整批），
+    // 硬失败后记入 runstate 回避 7 天，培育成功后自动重试。
+    const rsPlant = require("./runstate");
+    const badKey = `plantBad:${account?.id || ""}`;
+    const badUntil = rsPlant.get(badKey) || {};
+    const nowMs = Date.now();
+    const knownBad = new Set(Object.entries(badUntil)
+      .filter(([, until]) => Number(until) > nowMs).map(([id]) => Number(id)));
+    if (knownBad.size && mode !== "specific") {
+      const raw = pool.length;
+      pool = pool.filter((f) => !knownBad.has(f.flower_id));
+      if (pool.length !== raw) log(`[landPlant] 回避实测不可种 ${raw - pool.length} 种（7天后重试）`);
+    }
+
     if (!pool.length) {
       // specific 是用户显式白名单，不可擅自替换成别的花；其余模式过滤后为空时，
       // 回退到「背包里且已培育」的全部花种，避免账户因 quality 配太窄而长期空地。
@@ -1443,7 +1477,23 @@ registerModule("landPlant", "种花配置", async ({ session, log, signal, opts,
         });
         log(`[landPlant] 任务优先级 ${prio.join(" > ")}`);
       }
-      const firstPlan = planPlanting(empty, orderedPool, conf);
+      // demand 模式：注入近 3 天实际消耗率，按库存可撑天数补种
+      const planConf = mode === "demand"
+        ? { ...conf, _demandRates: require("./demand").rates(account?.id, 3) }
+        : conf;
+      if (mode === "demand") {
+        const coverDays = Math.max(1, Number(conf.demand_cover_days ?? 7) || 7);
+        const urgent = orderedPool
+          .map((p) => ({ ...p, rate: Number(planConf._demandRates.get(p.flower_id) || 0) }))
+          .filter((p) => p.rate >= Math.max(0, Number(conf.demand_min_rate ?? 1) || 0)
+            && p.count < p.rate * coverDays)
+          .sort((a, b) => (a.count / a.rate) - (b.count / b.rate))
+          .slice(0, 5);
+        log(urgent.length
+          ? `[landPlant] 按消耗补种（目标覆盖 ${coverDays} 天）：${urgent.map((p) => `${p.name} 日耗${p.rate.toFixed(1)} 库存${p.count} 可撑${(p.count / p.rate).toFixed(1)}天`).join("；")}`
+          : `[landPlant] 按消耗补种：高消耗花库存均已覆盖 ${coverDays} 天，退回补库存轮换`);
+      }
+      const firstPlan = planPlanting(empty, orderedPool, planConf);
       log(`[landPlant] 种植计划 ${firstPlan.length} 批（模式 ${mode}，可用花种 ${orderedPool.length}）`);
 
       // 弹性种植：
@@ -1462,7 +1512,7 @@ registerModule("landPlant", "种花配置", async ({ session, log, signal, opts,
         if (signal?.aborted) return;
         const availPool = orderedPool.filter((p) => !bad.has(p.flower_id));
         if (!availPool.length) { log("[landPlant] 可用花种已全部不可种，停止"); break; }
-        const rounds = planPlanting(pending.map((landId) => ({ landId })), availPool, conf);
+        const rounds = planPlanting(pending.map((landId) => ({ landId })), availPool, planConf);
         if (!rounds.length) break;
         let roundProgress = false;
         let roundBlacklisted = false;
@@ -1481,8 +1531,11 @@ registerModule("landPlant", "种花配置", async ({ session, log, signal, opts,
             if (isCriticalSessionError(e)) throw e;
             const msg = String(e.message || "");
             if (isHard(msg)) {
-              // 这朵花本身不可种：本轮回避，下轮用其它花重排（不放弃整场）
+              // 这朵花本身不可种：本轮回避并持久记录 7 天，下轮用其它花重排（不放弃整场）
               bad.add(b.flowerId);
+              const cur = rsPlant.get(badKey) || {};
+              cur[String(b.flowerId)] = Date.now() + 7 * 86400000;
+              rsPlant.set(badKey, cur);
               roundBlacklisted = true;
               log(`[landPlant] 花 ${nm} 不可种（${msg.slice(0, 24)}），本轮回避`);
               break;
@@ -1852,3 +1905,6 @@ registerModule("friendStealFull", "好友偷花", async ({ session, log, signal,
 
   log(`[steal] 本轮结束：偷取 ${done} 次${dailyDone ? "（当日次数已用完，明天继续）" : ""}`);
 });
+
+// 供离线测试直接验证种植计划（不改变运行行为）
+module.exports = { _pickSequence: pickSequence, _planPlanting: planPlanting };

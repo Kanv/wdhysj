@@ -13,6 +13,7 @@ const gs = require("./gamestate");
 const oputil = require("./oputil");
 const flowers = require("./flowers");
 const actprobe = require("./actprobe");
+const demand = require("./demand");
 // data/ 不入库（本地运行数据）；花艺名称表缺失时用 itemId 兜底，保证全新克隆能启动
 let flowerArtCatalog = {};
 try { flowerArtCatalog = require("../data/flowerart.json"); } catch {}
@@ -1838,7 +1839,10 @@ registerModule("flowerMarketFull", "花市", async ({ session, log, signal, opts
         const v = await step(session, log, "flowerMarket.putFlowerBatch",
           { shelfIds, flowerId: f.flower_id, count: cnt, priceIdx, password: conf.password || "" },
           `[花市] 上架 ${f.name}×${cnt} → 架${shelfIds.join(",")}`);
-        if (v && Object.keys(v).length) put += shelfIds.length;
+        if (v && Object.keys(v).length) {
+          put += shelfIds.length;
+          demand.record(account?.id, f.flower_id, cnt * shelfIds.length);
+        }
         else {
           // 上架被拒：货架状态来自登录
           // 快照可能已过期，继续对剩余货架逐个试只会连环失败。本轮停上架，
@@ -2217,8 +2221,12 @@ registerModule("residentOrders", "居民订单", async ({ session, log, signal, 
       await sleep(Math.max(stepDelay(opts), 1500));
       continue;
     }
-    const v = await step(session, log, "orderFlower.finishOrder", { boxId }, `[居民订单] 交单 ${boxId}`);
-    if (v && Object.keys(v).length) { done++; frequentStreak = 0; }
+    const v = await step(session, log, "orderFlower.finishOrder", { boxId },
+      `[居民订单] 交单 ${boxId}${flowerId ? `（${flowers.name(flowerId)}×${Number(order?.["2"]?.[0]?.[1] ?? 1) || 1}）` : ""}`);
+    if (v && Object.keys(v).length) {
+      done++; frequentStreak = 0;
+      demand.recordList(account?.id, Array.isArray(order?.["2"]) ? order["2"] : []);
+    }
     else if (/操作频繁/.test(session.__lastStepError || "")) {
       // 实查模式 F→OK→OK→F→F→F：首单常失败、中间能成、连交后进
       // 操作频繁窗口。连续 3 次频繁才停，保留中间的成功机会，
@@ -2248,7 +2256,7 @@ registerModule("residentOrders", "居民订单", async ({ session, log, signal, 
 });
 
 // 绸缎订单（补时段 + 上限）
-registerModule("satinOrders", "绸缎订单", async ({ session, log, signal, opts, cfg }) => {
+registerModule("satinOrders", "绸缎订单", async ({ session, log, signal, opts, cfg, account }) => {
   const conf = cfg?.satin_orders || {};
   if (!orderGuard(conf, log, "绸缎订单")) return;
   const limit = Math.max(1, Number(conf.satin_finish_limit ?? 120) || 120);
@@ -2265,6 +2273,7 @@ registerModule("satinOrders", "绸缎订单", async ({ session, log, signal, opt
     } else {
       const v = await step(session, log, "orderFlower.finishSatinOrder", {}, `[绸缎订单] 交单 ${done + 1}`);
       if (!v || !Object.keys(v).length) break;
+      demand.recordList(account?.id, Array.isArray(order["0"]) ? order["0"] : []);
       done++;
     }
     await sleep(stepDelay(opts));
@@ -2273,7 +2282,7 @@ registerModule("satinOrders", "绸缎订单", async ({ session, log, signal, opt
 });
 
 // 建材订单（补时段 + 上限）
-registerModule("decorateOrders", "建材订单", async ({ session, log, signal, opts, cfg }) => {
+registerModule("decorateOrders", "建材订单", async ({ session, log, signal, opts, cfg, account }) => {
   const conf = cfg?.decorate_orders || {};
   if (!orderGuard(conf, log, "建材订单")) return;
   const limit = Math.max(1, Number(conf.decorate_finish_limit ?? 120) || 120);
@@ -2290,6 +2299,7 @@ registerModule("decorateOrders", "建材订单", async ({ session, log, signal, 
     } else {
       const v = await step(session, log, "orderFlower.finishDecorateOrder", {}, `[建材订单] 交单 ${done + 1}`);
       if (!v || !Object.keys(v).length) break;
+      demand.recordList(account?.id, Array.isArray(order["0"]) ? order["0"] : []);
       done++;
     }
     await sleep(stepDelay(opts));
@@ -2298,7 +2308,7 @@ registerModule("decorateOrders", "建材订单", async ({ session, log, signal, 
 });
 
 // 顾客订单（补 cultivable_only / daily_finish_limit / execute_time / flower_shop_coin_amounts）
-registerModule("customerOrders", "顾客订单", async ({ session, log, signal, opts, cfg }) => {
+registerModule("customerOrders", "顾客订单", async ({ session, log, signal, opts, cfg, account }) => {
   const conf = cfg?.customer_orders || {};
   if (!orderGuard(conf, log, "顾客订单")) return;
 
@@ -2366,9 +2376,12 @@ registerModule("customerOrders", "顾客订单", async ({ session, log, signal, 
     if (artId && have < num) {
       const recipe = recipeOf(artId);
       if (recipe) {
-        await step(session, log, "flowerArt.makeFlowerArt",
+        const made = await step(session, log, "flowerArt.makeFlowerArt",
           { vaseId: recipe.vaseId, flowersIds: recipe.flowerIds, num: num - have },
           `[顾客订单] 现做花艺 ${artId}×${num - have}`);
+        if (made && Object.keys(made).length) {
+          for (const fid of recipe.flowerIds) demand.record(account?.id, fid, num - have);
+        }
         await sleep(stepDelay(opts));
       }
     }
@@ -2488,7 +2501,7 @@ registerModule("teamOrders", "组团订单", async ({ session, log, signal, opts
 });
 
 // 宫廷特供（court_order：auto_complete / quality_filter / free_refresh_on_filtered）
-registerModule("courtOrder", "宫廷特供", async ({ session, log, signal, opts, cfg }) => {
+registerModule("courtOrder", "宫廷特供", async ({ session, log, signal, opts, cfg, account }) => {
   const conf = cfg?.court_order || {};
   if (conf.auto_complete === false) { log("[宫廷] 自动完成已关闭"); return; }
   await step(session, log, "orderPalace.enter", {}, "[宫廷] 看板");
@@ -2516,7 +2529,10 @@ registerModule("courtOrder", "宫廷特供", async ({ session, log, signal, opts
       log(`[宫廷] ${flowers.name(flowerId)} 库存 ${gs.bagCount(session, flowerId)} < ${needNum}，等种花补齐`); break;
     }
     const v = await step(session, log, "orderPalace.finishOrder", {}, `[宫廷] 交单 ${i + 1}`);
-    if (v && Object.keys(v).length) { done++; await sleep(stepDelay(opts)); continue; }
+    if (v && Object.keys(v).length) {
+      done++; demand.record(account?.id, flowerId, needNum);
+      await sleep(stepDelay(opts)); continue;
+    }
     break;
   }
   log(`[宫廷] 本轮 ${done} 单（排除品质 ${[...excluded].join("/") || "无"}）`);
@@ -2656,7 +2672,7 @@ async function collectFlowerArtRewards(session, log, signal, opts, conf) {
   }
 }
 
-registerModule("flowerArt", "花艺", async ({ session, log, signal, opts, cfg }) => {
+registerModule("flowerArt", "花艺", async ({ session, log, signal, opts, cfg, account }) => {
   const conf = cfg?.flower_art || {};
   await collectFlowerArtRewards(session, log, signal, opts, conf);
   const rackMap = () => gs.totMap(gs.block(session, 104));
@@ -2717,6 +2733,7 @@ registerModule("flowerArt", "花艺", async ({ session, log, signal, opts, cfg }
         { vaseId: recipe.vaseId, flowersIds: recipe.flowerIds, num: count }, `[花艺] 制作 ${recipe.label} ×${count}`);
       // 首选配方花瓶未获得等单配方失败不终止整轮：换下一个配方继续试（上限 10 个）
       if (!v || !Object.keys(v).length) { await sleep(stepDelay(opts)); continue; }
+      for (const [id, n] of materials) demand.record(account?.id, id, count * n);
       needed -= count;
       expectedArt.set(recipe.itemId, Number(expectedArt.get(recipe.itemId) ?? initialArtBag[String(recipe.itemId)] ?? 0) + count);
       for (const [id, n] of materials) bag[String(id)] = Math.max(0, Number(bag[String(id)] || 0) - count * n);
