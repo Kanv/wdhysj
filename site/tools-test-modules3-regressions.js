@@ -408,6 +408,45 @@ async function run() {
   assert(calls.some((c) => c.op === "bestie.handleApply"), "挚友有空槽应同意申请");
   assert(!calls.some((c) => c.op === "bestie.unlockSlot"), "挚友 unlockSlot 付费不得自动发");
 
+  // --- 2026-12-27 数据分析修复回归 ---
+  // 顾客旧单 dataErr：完成失败后不再补发拒绝，下一轮不再重试同一单
+  calls.length = 0;
+  const custSession = mk({
+    109: { 0: { 1: { 3: { 1: 300101, 2: 1 } } } },
+    7: { 0: { 32: { 300101: 5 } } },
+  }, (op) => {
+    if (op === "orderCustomer.finishOrder") throw new Error("数据有误（code=$dataErr args=[]）");
+    return { 1: {} };
+  });
+  await engine.getModule("customerOrders").run({ ...ctx, session: custSession, cfg: { customer_orders: { auto_reject: true, cultivable_only: true } } });
+  assert(calls.filter((c) => c.op === "orderCustomer.finishOrder").length === 1, "顾客旧单应尝试完成一次");
+  assert(!calls.some((c) => c.op === "orderCustomer.rejectOrder"), "dataErr 后不得再补发拒绝（只会再回 dataErr）");
+  calls.length = 0;
+  await engine.getModule("customerOrders").run({ ...ctx, session: custSession, cfg: { customer_orders: { auto_reject: true, cultivable_only: true } } });
+  assert(!calls.some((c) => c.op === "orderCustomer.finishOrder" || c.op === "orderCustomer.rejectOrder"), "已标记的旧单下一轮不得重试完成/拒绝");
+  // salary 571 当日只探一次
+  calls.length = 0;
+  const salarySession = mk({}, () => { throw new Error("服务器拒绝请求（code=571 args=[]）"); });
+  await engine.getModule("salary").run({ ...ctx, account: { id: 987001 }, session: salarySession });
+  await engine.getModule("salary").run({ ...ctx, account: { id: 987001 }, session: salarySession });
+  assert(calls.filter((c) => c.op === "usr.getSalary").length === 1, "salary 回 571 后当日不得每轮重发");
+  // 花艺坏花瓶缓存：第一轮失败的花瓶第二轮直接跳过
+  calls.length = 0;
+  const vaseSession = mk({
+    104: { 0: { 1: { 1: 1, 2: 0, 3: 0 } } },
+    7: { 0: { 32: Object.fromEntries(Array.from({ length: 80 }, (_, i) => [23001 + i, 50])) } },
+  }, (op) => {
+    if (op === "flowerArt.makeFlowerArt") throw new Error("尚未获得花瓶（code=flowerArt_tips1 args=[]）");
+    return { 1: {} };
+  });
+  const vaseCfg = { flower_art: { auto_put: true, auto_make: true, put_count: 12 } };
+  await engine.getModule("flowerArt").run({ ...ctx, account: { id: 987002 }, session: vaseSession, cfg: vaseCfg });
+  const firstVases = new Set(calls.filter((c) => c.op === "flowerArt.makeFlowerArt").map((c) => c.body.vaseId));
+  assert(firstVases.size > 0, "花艺应尝试制作");
+  calls.length = 0;
+  await engine.getModule("flowerArt").run({ ...ctx, account: { id: 987002 }, session: vaseSession, cfg: vaseCfg });
+  assert(!calls.some((c) => c.op === "flowerArt.makeFlowerArt" && firstVases.has(c.body.vaseId)), "坏花瓶缓存后第二轮不得重试同一花瓶");
+
   process.stdout.write("PASS: real zoo schema, miniGame type, guild land schema/filter, market names, flower art inventory, water schemas/thresholds, court guards, pearl hire shop/tier guards, control errors\n");
 }
 

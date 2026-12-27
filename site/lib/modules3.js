@@ -2248,8 +2248,16 @@ registerModule("residentOrders", "居民订单", async ({ session, log, signal, 
   }
   rs.mark(rwdKey);
   for (const target of [1, 2, 3]) {
+    // 已领过的 target 当日不再重发：实测 2026-12-27 双号「已领取」305 次/天，
+    // 全是同一 target 每轮探。成功或回「已领取」都标记当日完成。
+    const tKey = account?.id ? `residentRwdDone:${account.id}:${target}` : null;
+    if (tKey && rs.isToday(tKey)) continue;
     const v = await step(session, log, "orderFlower.recvOrderRwd", { target }, `[居民订单] 领奖 target=${target}`);
-    if (!v || !Object.keys(v).length) break;
+    if (v && Object.keys(v).length) { if (tKey) rs.markToday(tKey); }
+    else {
+      if (tKey && /已领取/.test(session.__lastStepError || "")) rs.markToday(tKey);
+      break;
+    }
     await sleep(stepDelay(opts));
   }
   log(`[居民订单] 本轮 ${done}/${boxIds.length} 单（上限 ${limit}）`);
@@ -2331,27 +2339,49 @@ registerModule("customerOrders", "顾客订单", async ({ session, log, signal, 
 
   // artId 是成品花艺ID：背包成品足够直接交；不足时按配方鲜花库存判断能否现做
   const recipeOf = (artId) => FLOWER_ART_RECIPES.find((r) => r.itemId === artId);
+  // loginData 深合并不会删掉已完成/已拒绝的订单，旧单残留在 orderMap 里
+  // 每轮被当新单重试：完成/拒绝都回 $dataErr，还反复现做同一件花艺耗材料
+  // （2026-12-27 双号 dataErr 2730 次/天）。处理成功或回 $dataErr 的
+  // 订单签名记 2 小时（runstate 落盘，重启不丢），期间不再重试同一单。
+  const rs = require("./runstate");
+  const sigOf = (npcId, o) => `${npcId}:${JSON.stringify(o || {})}`;
+  const handledKey = (sig) => account?.id ? `custHandled:${account.id}:${sig}` : null;
+  const isHandled = (npcId, o) => {
+    const k = handledKey(sigOf(npcId, o));
+    return k ? !!rs.get(k) : (session.__custHandled || new Set()).has(sigOf(npcId, o));
+  };
+  const markHandled = (npcId, o) => {
+    const sig = sigOf(npcId, o), k = handledKey(sig);
+    if (k) rs.set(k, { at: Date.now(), until: Date.now() + 2 * 3600 * 1000 });
+    else (session.__custHandled ||= new Set()).add(sig);
+    const live = orderMapOf(session.loginData);
+    if (live) delete live[String(npcId)];
+  };
+  const isDataErr = () => /\$dataErr/.test(session.__lastStepError || "");
   const canServe = (o) => {
     const artId = Number(o["1"] ?? 0), num = Math.max(1, Number(o["2"] ?? 1));
     if (!artId) return true;
     if (gs.bagCount(session, artId) >= num) return true;
     const recipe = recipeOf(artId);
     if (!recipe) return false;
+    // 花瓶未获得的配方现做必失败（花艺模块已缓存坏花瓶），直接判不可交付走拒绝
+    if (account?.id && rs.get(`badVase:${account.id}:${recipe.vaseId}`)) return false;
     const need = num - gs.bagCount(session, artId);
     return recipe.flowerIds.every((fid) => gs.bagCount(session, fid) >= need);
   };
-  let targets = npcIds;
+  let targets = npcIds.filter((id) => !isHandled(id, map[String(id)] || {}));
   if (conf.cultivable_only) {
-    targets = npcIds.filter((id) => canServe(map[String(id)] || {}));
+    targets = targets.filter((id) => canServe(map[String(id)] || {}));
     log(`[顾客订单] 可交付筛选后 ${targets.length}/${npcIds.length}（成品/配方材料）`);
     // 不可交付单若只过滤不拒绝，会永久占住到访位、新单不再生成（一号卡死实测）。
     // auto_reject 开时直接拒绝并生成新单；guestNpcIdList 传当前到访列表。
-    const stuck = npcIds.filter((id) => !targets.includes(id));
+    const stuck = npcIds.filter((id) => !targets.includes(id) && !isHandled(id, map[String(id)] || {}));
     if (conf.auto_reject && stuck.length) {
       for (const npcId of stuck) {
         if (signal?.aborted) return;
-        await step(session, log, "orderCustomer.rejectOrder",
+        const v = await step(session, log, "orderCustomer.rejectOrder",
           { npcId, guestNpcIdList: npcIds }, `[顾客订单] 拒绝不可交付 ${npcId}`);
+        if ((v && Object.keys(v).length) || isDataErr()) markHandled(npcId, map[String(npcId)] || {});
         await sleep(stepDelay(opts));
       }
       const gen = await step(session, log, "orderCustomer.genOrder",
@@ -2360,7 +2390,7 @@ registerModule("customerOrders", "顾客订单", async ({ session, log, signal, 
       const freshIds = gs.numKeys(fresh).filter((id) => !targets.includes(id));
       for (const id of freshIds) {
         map[String(id)] = fresh[String(id)];
-        if (canServe(fresh[String(id)] || {})) targets.push(id);
+        if (!isHandled(id, fresh[String(id)] || {}) && canServe(fresh[String(id)] || {})) targets.push(id);
       }
       if (freshIds.length) log(`[顾客订单] 新生成 ${freshIds.length} 个，可交付合计 ${targets.length}`);
     }
@@ -2387,9 +2417,13 @@ registerModule("customerOrders", "顾客订单", async ({ session, log, signal, 
     }
     const v = await step(session, log, "orderCustomer.finishOrder",
       { npcId, guestNpcIdList: npcIds }, `[顾客订单] 完成 ${npcId}`);
-    if (v && Object.keys(v).length) done++;
-    else if (conf.auto_reject) {
-      await step(session, log, "orderCustomer.rejectOrder", { npcId, guestNpcIdList: npcIds }, `[顾客订单] 拒绝 ${npcId}`);
+    if (v && Object.keys(v).length) { done++; markHandled(npcId, o); }
+    else if (isDataErr()) {
+      // 旧单残留：拒绝也只会再回一次 $dataErr，直接标记不再重试
+      markHandled(npcId, o);
+    } else if (conf.auto_reject) {
+      const rv = await step(session, log, "orderCustomer.rejectOrder", { npcId, guestNpcIdList: npcIds }, `[顾客订单] 拒绝 ${npcId}`);
+      if ((rv && Object.keys(rv).length) || isDataErr()) markHandled(npcId, o);
     }
     await sleep(stepDelay(opts));
   }
@@ -2717,8 +2751,15 @@ registerModule("flowerArt", "花艺", async ({ session, log, signal, opts, cfg, 
   // 按配置仅在有空架时制作。配方材料来自参考站花艺表，未配置配方时使用库存可满足的配方。
   if (conf.auto_make && needed > 0) {
     const bag = { ...gs.bagOf(session) };
+    // 花瓶未获得的配方制作必回 flowerArt_tips1。原逻辑按售价排序每轮
+    // 重试同样的前 10 个高价配方（2026-12-27 双号制作 1975 次全失败、
+    // 成功 0 次），永远轮不到能做的低价配方。坏花瓶缓存 24 小时
+    // （runstate 落盘），过滤后自然下探到可制作配方；24h 后复检一次，
+    // 活动拿到新花瓶也能恢复。
+    const rs = require("./runstate");
+    const badVase = (vaseId) => !!(account?.id && rs.get(`badVase:${account.id}:${vaseId}`));
     const candidates = selected.map((r) => ({ ...r, stock: r.flowerIds.map((id) => Number(bag[String(id)] ?? 0)) }))
-      .filter((r) => r.stock.every((n) => n > 0));
+      .filter((r) => r.stock.every((n) => n > 0) && !badVase(r.vaseId));
     if (conf.sort_strategy === "stock") candidates.sort((a, b) => Math.min(...b.stock) - Math.min(...a.stock) || a.itemId - b.itemId);
     else candidates.sort((a, b) => b.salePrice - a.salePrice || a.itemId - b.itemId);
     let makeTries = 0;
@@ -2732,7 +2773,13 @@ registerModule("flowerArt", "花艺", async ({ session, log, signal, opts, cfg, 
       const v = await step(session, log, "flowerArt.makeFlowerArt",
         { vaseId: recipe.vaseId, flowersIds: recipe.flowerIds, num: count }, `[花艺] 制作 ${recipe.label} ×${count}`);
       // 首选配方花瓶未获得等单配方失败不终止整轮：换下一个配方继续试（上限 10 个）
-      if (!v || !Object.keys(v).length) { await sleep(stepDelay(opts)); continue; }
+      if (!v || !Object.keys(v).length) {
+        if (account?.id && /flowerArt_tips1|尚未获得花瓶/.test(session.__lastStepError || "")) {
+          rs.set(`badVase:${account.id}:${recipe.vaseId}`, { at: Date.now(), until: Date.now() + 24 * 3600 * 1000 });
+          log(`[花艺] 花瓶 ${recipe.vaseId} 未获得，24 小时内跳过该花瓶配方`);
+        }
+        await sleep(stepDelay(opts)); continue;
+      }
       for (const [id, n] of materials) demand.record(account?.id, id, count * n);
       needed -= count;
       expectedArt.set(recipe.itemId, Number(expectedArt.get(recipe.itemId) ?? initialArtBag[String(recipe.itemId)] ?? 0) + count);
